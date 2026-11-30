@@ -8,12 +8,12 @@ else on the line.
 
 There are two very different kinds of pin, and conflating them would be a bug:
 
-  * A program with `source = "flake"` or `"github"` owns its `rev`. Changing it
-    affects that program and nothing else.
+  * A program fetched from a repo of its own owns its `rev`. Changing it affects
+    that program and nothing else.
 
-  * A program with `source = "stable"` does *not* own a revision — it cites a
-    snapshot by name. Moving that snapshot moves every program citing it. The
-    caller is expected to say so out loud before asking for this.
+  * A program that comes from nixpkgs does *not* own a revision — it cites an
+    alias by name. Moving that alias moves every program citing it. The caller
+    is expected to say so out loud before asking for this.
 """
 
 from __future__ import annotations
@@ -59,15 +59,38 @@ def _check_rev(rev: str) -> None:
         raise EditError(f"{rev!r} is not a full 40-character revision")
 
 
-def _sources_bounds(lines: list[str]) -> tuple[int, int]:
-    """Line range of the `sources` block, so a name cannot match outside it."""
+# Not anchored to the start of the line: entries are written as one-liners as
+# often as blocks, so `rev` is just as likely to sit mid-line next to `name`.
+_INLINE_REV = re.compile(r'(rev\s*=\s*")([0-9a-f]{40})(")')
+
+
+def _edit_rev_on_line(path: Path, lines: list[str], index: int, new_rev: str) -> Edit | None:
+    """Swap the revision on one line, or None if that line has no revision."""
+    line = lines[index]
+    found = _INLINE_REV.findall(line)
+    if not found:
+        return None
+    if len(found) > 1:
+        raise EditError(f"{path}:{index + 1} has {len(found)} revisions on one line")
+    if found[0][1] == new_rev:
+        raise EditError(f"already at {new_rev[:7]}")
+    return Edit(
+        path=path,
+        line_number=index + 1,
+        before=line,
+        after=_INLINE_REV.sub(rf"\g<1>{new_rev}\g<3>", line),
+    )
+
+
+def _block_bounds(lines: list[str], header: re.Pattern, what: str) -> tuple[int, int]:
+    """Line range of a `<name> = { … }` block, by counting braces from its header."""
     start = None
     for i, line in enumerate(lines):
-        if re.match(r"^\s*sources\s*=", line):
+        if header.match(line):
             start = i
             break
     if start is None:
-        raise EditError("no `sources = ` block found in packages.nix")
+        raise EditError(f"{what} not found in packages.nix")
 
     depth = 0
     for i in range(start, len(lines)):
@@ -77,34 +100,45 @@ def _sources_bounds(lines: list[str]) -> tuple[int, int]:
     return start, len(lines) - 1
 
 
-def plan_snapshot_rev(path: Path, name: str, new_rev: str) -> Edit:
-    """Point the named snapshot in `sources` at `new_rev`."""
+def plan_alias_rev(path: Path, name: str, new_rev: str) -> Edit:
+    """Point the named alias' `rev` at `new_rev`.
+
+    The revision lives one level in — inside the alias' own block — so this
+    narrows twice: first to `aliases = { … }`, then to `<name> = { … }` within
+    it. That way a `rev` belonging to some program entry can never be hit.
+    """
     _check_rev(new_rev)
     lines = path.read_text().splitlines()
-    start, end = _sources_bounds(lines)
 
-    pattern = re.compile(rf'^(\s*{re.escape(name)}\s*=\s*)"([0-9a-f]{{40}})"(\s*;.*)$')
-    hits = [
-        (i, m) for i, line in enumerate(lines[start : end + 1], start) if (m := pattern.match(line))
+    outer_start, outer_end = _block_bounds(
+        lines, re.compile(r"^\s*aliases\s*=\s*\{"), "an `aliases = {` block"
+    )
+    window = lines[outer_start : outer_end + 1]
+
+    inner_start, inner_end = _block_bounds(
+        window,
+        re.compile(rf"^\s*{re.escape(name)}\s*=\s*\{{"),
+        f"an alias called `{name}`",
+    )
+
+    first = outer_start + inner_start
+    candidates = [
+        i for i in range(first, outer_start + inner_end + 1) if _INLINE_REV.search(lines[i])
     ]
 
-    if not hits:
+    if not candidates:
         raise EditError(
-            f"`{name}` is not a literal revision inside `sources`. If it is an alias "
-            f"(like `base = stable;`), change the entry it points at instead."
+            f'the alias `{name}` has no full-length `rev = "…"`. A partial alias '
+            f"(one that only sets kind and owner) has no revision of its own: the "
+            f"revision lives on each entry that uses it."
         )
-    if len(hits) > 1:
-        raise EditError(f"`{name}` appears {len(hits)} times inside `sources`; refusing to guess")
+    if len(candidates) > 1:
+        raise EditError(f"the alias `{name}` has {len(candidates)} revisions; refusing to guess")
 
-    index, match = hits[0]
-    if match.group(2) == new_rev:
-        raise EditError(f"`{name}` is already at {new_rev[:7]}")
-    return Edit(
-        path=path,
-        line_number=index + 1,
-        before=lines[index],
-        after=f'{match.group(1)}"{new_rev}"{match.group(3)}',
-    )
+    edit = _edit_rev_on_line(path, lines, candidates[0], new_rev)
+    if edit is None:  # unreachable: candidates came from the same pattern
+        raise EditError(f"the alias `{name}` has no revision to change")
+    return edit
 
 
 def plan_program_rev(path: Path, program: str, new_rev: str) -> Edit:
@@ -120,26 +154,23 @@ def plan_program_rev(path: Path, program: str, new_rev: str) -> Edit:
         raise EditError(f'"{program}" appears {len(anchors)} times; refusing to guess')
 
     anchor = anchors[0]
-    rev_pattern = re.compile(r'^(\s*rev\s*=\s*)"([0-9a-f]{40})"(\s*;.*)$')
     other_name = re.compile(r'\bname\s*=\s*"')
     indent = len(lines[anchor]) - len(lines[anchor].lstrip())
 
-    # The entry ends at whichever comes first: the next entry's `name`, or a
-    # closing brace outdented past this one. Counting braces from the anchor
-    # would not work — entries are written both as one-liners and as blocks
-    # whose opening brace sits on the previous line.
+    # The entry is just as often a one-liner as a block, so look on the anchor
+    # line first: `rev` usually sits right there next to `name`.
+    edit = _edit_rev_on_line(path, lines, anchor, new_rev)
+    if edit is not None:
+        return edit
+
+    # Block form. The entry ends at whichever comes first: the next entry's
+    # `name`, or a closing brace outdented past this one. Counting braces from
+    # the anchor would not work, since the opening one is on the line above.
     for i in range(anchor + 1, len(lines)):
         line = lines[i]
-        match = rev_pattern.match(line)
-        if match:
-            if match.group(2) == new_rev:
-                raise EditError(f"`{program}` is already at {new_rev[:7]}")
-            return Edit(
-                path=path,
-                line_number=i + 1,
-                before=line,
-                after=f'{match.group(1)}"{new_rev}"{match.group(3)}',
-            )
+        edit = _edit_rev_on_line(path, lines, i, new_rev)
+        if edit is not None:
+            return edit
         stripped = line.strip()
         outdented_close = stripped.startswith("}") and (len(line) - len(line.lstrip())) < indent
         if other_name.search(line) or outdented_close:
@@ -147,7 +178,7 @@ def plan_program_rev(path: Path, program: str, new_rev: str) -> Edit:
 
     raise EditError(
         f'"{program}" has no full-length `rev = "..."` line to change. '
-        "Packages that come from nixpkgs cite a snapshot by name instead of "
-        "carrying their own revision — move the snapshot, or give this program "
-        "its own entry in `sources`."
+        "Packages that come from nixpkgs cite an alias by name instead of "
+        "carrying their own revision — move the alias, or give this program its "
+        "own alias in `aliases`."
     )

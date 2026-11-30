@@ -198,22 +198,22 @@ class Detail(Screen):
 
         try:
             if program.from_nixpkgs:
-                # A nixpkgs package does not own a revision: it cites a snapshot
-                # by name. Moving the snapshot moves everything citing it, so
-                # say how many before asking.
-                snapshot = self.row.snapshot
-                if snapshot is None:
-                    raise edit_mod.EditError("this program cites no known snapshot")
-                plan = edit_mod.plan_snapshot_rev(path, snapshot.name, commit.sha)
+                # A nixpkgs package does not own a revision: it cites an alias by
+                # name. Moving the alias moves everything citing it, so say how
+                # many before asking.
+                alias = self.row.alias
+                if alias is None:
+                    raise edit_mod.EditError("this program cites no known alias")
+                plan = edit_mod.plan_alias_rev(path, alias.name, commit.sha)
                 affected = [
                     r.program.name
                     for r in self.app.report.rows  # type: ignore[attr-defined]
-                    if r.snapshot is not None and r.snapshot.name == snapshot.name
+                    if r.alias is not None and r.alias.name == alias.name
                 ]
-                question = f"Move the whole “{snapshot.name}” snapshot to {commit.short}?"
+                question = f"Move the whole “{alias.name}” alias to {commit.short}?"
                 detail = (
                     f"{program.name} comes from nixpkgs, so it has no revision of its own —\n"
-                    f"it cites the “{snapshot.name}” snapshot. This moves all "
+                    f"it cites the “{alias.name}” alias. This moves all "
                     f"{len(affected)} programs\nthat cite it, not just this one.\n\n"
                     f"{plan.diff()}"
                 )
@@ -251,7 +251,7 @@ class Main(Screen):
     ]
 
     CSS = """
-    #sources { padding: 1 2; height: auto; }
+    #aliases { padding: 1 2; height: auto; }
     #programs { height: 1fr; }
     """
 
@@ -261,7 +261,7 @@ class Main(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static(id="sources")
+        yield Static(id="aliases")
         yield DataTable(id="programs", cursor_type="row", zebra_stripes=True)
         yield Footer()
 
@@ -277,22 +277,24 @@ class Main(Screen):
             f"{'  ·  showing only those' if self.only_outdated else ''}"
         )
 
-        sources = Text()
-        for snapshot in report.snapshots:
-            latest = report.snapshot_latest.get(snapshot.name)
-            sources.append(f"{snapshot.name:<10}", style="bold")
-            sources.append(f"{snapshot.short}  ", style="")
-            sources.append(f"{snapshot.branch:<20}", style="dim")
-            if latest and latest != snapshot.rev:
-                sources.append(f"→ {latest[:7]}", style="yellow")
+        panel = Text()
+        for alias in report.aliases:
+            latest = report.alias_latest.get(alias.name)
+            panel.append(f"{alias.name:<16}", style="bold")
+            panel.append(f"{alias.short or '':<8} ")
+            panel.append(f"{alias.branch or alias.kind:<22}", style="dim")
+            if not alias.rev:
+                panel.append("partial", style="dim")
+            elif latest and latest != alias.rev:
+                panel.append(f"→ {latest[:7]}", style="yellow")
             elif latest:
-                sources.append("up to date", style="green")
+                panel.append("up to date", style="green")
             else:
-                sources.append("unknown", style="dim")
-            if snapshot.is_base:
-                sources.append("  (the OS)", style="dim")
-            sources.append("\n")
-        self.query_one("#sources", Static).update(sources)
+                panel.append("unknown", style="dim")
+            if alias.roles:
+                panel.append(f"  ({alias.roles})", style="dim")
+            panel.append("\n")
+        self.query_one("#aliases", Static).update(panel)
 
         # clear(columns=True) and re-add: DataTable sizes a column once, to the
         # widest value it has ever held, so filtering down to the outdated rows

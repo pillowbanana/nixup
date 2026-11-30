@@ -1,12 +1,12 @@
 """Putting the pieces together into one report.
 
-The expensive resource here is the GitHub API budget, so the report is built in
-two tiers:
+The expensive resource is the GitHub API budget, so the report is built in two
+tiers:
 
   * The survey — every program, what you have pinned, what the tracked branch
     offers, and whether that newer build is cached. Costs one `git ls-remote`
-    per remote and one `nix eval` per revision. No API calls at all for nixpkgs
-    packages, which is almost the whole list.
+    per remote and one `nix eval` per nixpkgs revision. No API calls at all for
+    packages that come from nixpkgs, which is almost the whole list.
 
   * The detail — the commits behind a single program. One API call, on demand.
 """
@@ -16,17 +16,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from . import bcache, forge, probe
-from .config import Config, Program, Snapshot
-
-NIXPKGS_URL = "https://github.com/NixOS/nixpkgs"
+from .config import NIXPKGS_KIND, REPO_KINDS, Alias, Config, Program
 
 
 @dataclass
 class Row:
-    """One program, as seen from both its pin and the branch it tracks."""
+    """One program, as seen from both its pin and whatever it tracks."""
 
     program: Program
-    snapshot: Snapshot | None = None
+    alias: Alias | None = None
 
     pinned_rev: str | None = None
     latest_rev: str | None = None
@@ -39,7 +37,18 @@ class Row:
     error: str | None = None
 
     @property
+    def trackable(self) -> bool:
+        """Can anything newer even be looked up?
+
+        A pin to a URL plus a hash has nothing to track: there is no branch and
+        no history, only the bytes you asked for.
+        """
+        return self.program.from_nixpkgs or self.program.kind in REPO_KINDS
+
+    @property
     def outdated(self) -> bool:
+        if not self.trackable:
+            return False
         if self.program.from_nixpkgs:
             return bool(
                 self.latest_version and self.version and self.latest_version != self.version
@@ -48,18 +57,25 @@ class Row:
 
     @property
     def source_label(self) -> str:
-        if self.program.from_nixpkgs:
-            return self.program.source
-        return f"{self.program.owner}/{self.program.repo}"
+        program = self.program
+        if program.from_nixpkgs:
+            return program.alias or NIXPKGS_KIND
+        if program.owner and program.repo:
+            return f"{program.owner}/{program.repo}"
+        return program.kind
 
     @property
     def pinned_label(self) -> str:
         if self.program.from_nixpkgs:
             return self.version or "?"
-        return (self.pinned_rev or "?")[:7]
+        if self.pinned_rev:
+            return self.pinned_rev[:7]
+        return self.program.version or self.program.kind
 
     @property
     def latest_label(self) -> str:
+        if not self.trackable:
+            return "—"
         if self.program.from_nixpkgs:
             return self.latest_version or "?"
         return (self.latest_rev or "?")[:7]
@@ -68,8 +84,8 @@ class Row:
 @dataclass
 class Report:
     config: Config
-    snapshots: list[Snapshot] = field(default_factory=list)
-    snapshot_latest: dict[str, str | None] = field(default_factory=dict)
+    aliases: list[Alias] = field(default_factory=list)
+    alias_latest: dict[str, str | None] = field(default_factory=dict)
     rows: list[Row] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -78,41 +94,39 @@ class Report:
         return [r for r in self.rows if r.outdated]
 
 
-def _dedup_snapshots(config: Config) -> list[Snapshot]:
-    """`base = stable` means two names, one revision. Show the real entries.
-
-    Keep every name — the user wrote them for a reason — but sort so the OS
-    snapshot comes first, since it is the consequential one.
-    """
-    return sorted(config.snapshots.values(), key=lambda s: (not s.is_base, s.name))
+def _ordered_aliases(config: Config) -> list[Alias]:
+    """The OS alias first: it is the consequential one."""
+    return sorted(config.aliases.values(), key=lambda a: (not a.is_os, a.name))
 
 
 def build(config: Config, *, check_cache: bool = True) -> Report:
-    report = Report(config=config, snapshots=_dedup_snapshots(config))
+    report = Report(config=config, aliases=_ordered_aliases(config))
 
-    # ── 1. Where do the tracked branches point right now? ────────────────────
-    branch_tips: dict[str, str | None] = {}
-    for snapshot in config.snapshots.values():
-        if snapshot.branch not in branch_tips:
+    # ── 1. Where does each alias' branch point right now? ────────────────────
+    tips: dict[tuple[str, str], str | None] = {}
+    for alias in config.aliases.values():
+        url, branch = alias.url, alias.branch
+        if not (url and branch):
+            report.alias_latest[alias.name] = None
+            continue
+        key = (url, branch)
+        if key not in tips:
             try:
-                branch_tips[snapshot.branch] = forge.ls_remote(NIXPKGS_URL, snapshot.branch)
+                tips[key] = forge.ls_remote(url, branch)
             except forge.ForgeError as exc:
-                branch_tips[snapshot.branch] = None
-                report.warnings.append(f"{snapshot.branch}: {exc}")
-        report.snapshot_latest[snapshot.name] = branch_tips[snapshot.branch]
+                tips[key] = None
+                report.warnings.append(f"{alias.name} ({branch}): {exc}")
+        report.alias_latest[alias.name] = tips[key]
 
     # ── 2. One nixpkgs evaluation per revision, pinned and latest alike ──────
     wanted: dict[str, set[str]] = {}
     for program in config.programs:
-        if not program.from_nixpkgs:
+        if not program.from_nixpkgs or not program.rev:
             continue
-        snapshot = config.snapshot_for(program)
-        if snapshot is None:
-            continue
-        wanted.setdefault(snapshot.rev, set()).add(program.name)
-        tip = report.snapshot_latest.get(snapshot.name)
+        wanted.setdefault(program.rev, set()).add(program.nixpkgs_attr)
+        tip = report.alias_latest.get(program.alias or "")
         if tip:
-            wanted.setdefault(tip, set()).add(program.name)
+            wanted.setdefault(tip, set()).add(program.nixpkgs_attr)
 
     probed: dict[str, dict[str, probe.Probed | None]] = {}
     for rev, names in wanted.items():
@@ -125,22 +139,14 @@ def build(config: Config, *, check_cache: bool = True) -> Report:
     # ── 3. One row per program ───────────────────────────────────────────────
     cache_probes: dict[str, Row] = {}
     for program in config.programs:
-        row = Row(program=program)
+        row = Row(program=program, alias=config.alias_of(program))
 
         if program.from_nixpkgs:
-            snapshot = config.snapshot_for(program)
-            row.snapshot = snapshot
-            if snapshot is None:
-                known = ", ".join(sorted(config.snapshots)) or "none"
-                row.error = f'source "{program.source}" is not in sources (have: {known})'
-                report.rows.append(row)
-                continue
+            row.pinned_rev = program.rev
+            row.latest_rev = report.alias_latest.get(program.alias or "")
 
-            row.pinned_rev = snapshot.rev
-            row.latest_rev = report.snapshot_latest.get(snapshot.name)
-
-            here = probed.get(snapshot.rev, {}).get(program.name)
-            there = probed.get(row.latest_rev or "", {}).get(program.name)
+            here = probed.get(program.rev or "", {}).get(program.nixpkgs_attr)
+            there = probed.get(row.latest_rev or "", {}).get(program.nixpkgs_attr)
 
             if here is None:
                 row.error = "not found in nixpkgs at the pinned revision"
@@ -152,17 +158,22 @@ def build(config: Config, *, check_cache: bool = True) -> Report:
                 row.path = there.path or row.path  # prefer the newer location
                 if there.store_hash:
                     cache_probes[there.store_hash] = row
-        else:
+
+        elif program.kind in REPO_KINDS:
             row.pinned_rev = program.rev
             url = program.forge_url
             if url:
                 try:
                     row.latest_rev = forge.ls_remote(url)
                 except forge.ForgeError as exc:
-                    # Shown on the row itself, not only in a footnote: an
-                    # unreachable remote must never read as "up to date".
+                    # On the row itself, not only in a footnote: an unreachable
+                    # remote must never read as "up to date".
                     row.error = str(exc)
                     report.warnings.append(f"{program.name}: {exc}")
+        else:
+            # tarball / binary / local: pinned by hash or by path. Nothing to
+            # compare against, and that is the point of them.
+            row.pinned_rev = None
 
         report.rows.append(row)
 
@@ -178,7 +189,7 @@ def build(config: Config, *, check_cache: bool = True) -> Report:
 
 
 def commits_for(row: Row) -> list[forge.Commit]:
-    """The commits between a program's pin and the tip it tracks.
+    """The commits between a program's pin and whatever it tracks.
 
     For nixpkgs this is filtered to the file that defines the package: without
     that filter the answer would be forty thousand commits, four of which
@@ -186,10 +197,11 @@ def commits_for(row: Row) -> list[forge.Commit]:
     """
     program = row.program
 
-    if not program.from_nixpkgs:
+    if not row.trackable or not row.outdated:
+        return []
+
+    if program.kind in REPO_KINDS:
         if not (program.owner and program.repo and row.pinned_rev and row.latest_rev):
-            return []
-        if row.pinned_rev == row.latest_rev:
             return []
         return forge.compare(program.owner, program.repo, row.pinned_rev, row.latest_rev).commits
 
@@ -208,24 +220,27 @@ def commits_for(row: Row) -> list[forge.Commit]:
 def to_json(report: Report) -> dict:
     return {
         "packages_nix": str(report.config.path),
-        "sources": [
+        "roles": {"os": report.config.os_alias, "default": report.config.default_alias},
+        "aliases": [
             {
-                "name": s.name,
-                "rev": s.rev,
-                "branch": s.branch,
-                "is_base": s.is_base,
-                "latest_rev": report.snapshot_latest.get(s.name),
+                "name": a.name,
+                "kind": a.kind,
+                "rev": a.rev,
+                "branch": a.branch,
+                "roles": a.roles,
+                "latest_rev": report.alias_latest.get(a.name),
                 "outdated": bool(
-                    report.snapshot_latest.get(s.name) and report.snapshot_latest[s.name] != s.rev
+                    report.alias_latest.get(a.name) and report.alias_latest[a.name] != a.rev
                 ),
             }
-            for s in report.snapshots
+            for a in report.aliases
         ],
         "programs": [
             {
                 "name": r.program.name,
                 "desc": r.program.desc,
-                "source": r.program.source,
+                "kind": r.program.kind,
+                "alias": r.program.alias,
                 "origin": r.source_label,
                 "pinned_rev": r.pinned_rev,
                 "latest_rev": r.latest_rev,
@@ -233,6 +248,7 @@ def to_json(report: Report) -> dict:
                 "latest_version": r.latest_version,
                 "nixpkgs_path": r.path,
                 "cached": r.cached,
+                "trackable": r.trackable,
                 "outdated": r.outdated,
                 "error": r.error,
             }

@@ -48,20 +48,24 @@ def _cache_mark(row: Row, style: _Style) -> str:
     return style.dim("?")
 
 
-def sources_block(report: Report, style: _Style) -> list[str]:
-    lines = [style.bold("sources")]
-    for snapshot in report.snapshots:
-        latest = report.snapshot_latest.get(snapshot.name)
-        role = " (the OS)" if snapshot.is_base else ""
-        if latest and latest != snapshot.rev:
+def aliases_block(report: Report, style: _Style) -> list[str]:
+    lines = [style.bold("aliases")]
+    for alias in report.aliases:
+        latest = report.alias_latest.get(alias.name)
+        role = f"  ({alias.roles})" if alias.roles else ""
+        if not alias.rev:
+            # A partial alias — owner and kind but no revision, meant to be
+            # completed by each entry that uses it. Nothing to track.
+            state = style.dim("partial")
+        elif latest and latest != alias.rev:
             state = style.yellow(f"→ {latest[:7]}")
         elif latest:
             state = style.green("up to date")
         else:
             state = style.dim("unknown")
         lines.append(
-            f"  {snapshot.name:<10} {snapshot.short}  "
-            f"{style.dim(snapshot.branch):<28} {state}{style.dim(role)}"
+            f"  {alias.name:<16} {alias.short or '':<8} "
+            f"{style.dim(alias.branch or alias.kind):<26} {state}{style.dim(role)}"
         )
     return lines
 
@@ -71,7 +75,7 @@ def table(report: Report, *, only_outdated: bool = False) -> str:
     rows = report.outdated if only_outdated else report.rows
 
     out: list[str] = []
-    out.extend(sources_block(report, style))
+    out.extend(aliases_block(report, style))
     out.append("")
 
     if not rows:
@@ -138,6 +142,8 @@ def detail(row: Row, commits: list[Commit]) -> str:
         out.append(f"  version  {row.pinned_label}  →  {row.latest_label}")
         if row.path:
             out.append(f"  defined  {row.path}")
+    if not row.trackable:
+        out.append(f"  pinned   by hash: {program.hash or program.url or 'n/a'}")
     if row.pinned_rev:
         out.append(f"  pinned   {row.pinned_rev}")
     if row.latest_rev and row.latest_rev != row.pinned_rev:
@@ -145,6 +151,15 @@ def detail(row: Row, commits: list[Commit]) -> str:
     if row.outdated:
         out.append(f"  cache    {_cache_mark(row, style) or 'unknown'}")
     out.append("")
+
+    if not row.trackable:
+        out.append(
+            style.dim(
+                "Pinned to a URL and a hash: there is no branch and no history to\n"
+                "compare against, which is the point of pinning it that way."
+            )
+        )
+        return "\n".join(out)
 
     if not row.outdated:
         out.append(style.green("Already on the latest known revision."))
@@ -154,12 +169,9 @@ def detail(row: Row, commits: list[Commit]) -> str:
         out.append(style.dim("No commits found for this package in that range."))
         return "\n".join(out)
 
-    label = (
-        "commits touching this package since your pin"
-        if program.from_nixpkgs
-        else "commits since your pin"
-    )
-    out.append(style.bold(f"{len(commits)} {label}, newest first:"))
+    what = "commit" if len(commits) == 1 else "commits"
+    where = "touching this package" if program.from_nixpkgs else "in this repository"
+    out.append(style.bold(f"{len(commits)} {what} {where} since your pin, newest first:"))
     out.append("")
     for commit in commits:
         out.append(f"  {style.yellow(commit.short)}  {style.dim(commit.day)}  {commit.subject}")

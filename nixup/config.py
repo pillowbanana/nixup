@@ -1,19 +1,24 @@
-"""Reading packages.nix, plus the one thing it does not record.
+"""Reading packages.nix.
 
-`sources` maps a name to a revision. That is all a rebuild needs — a revision is
-a complete answer. But to say "you are N commits behind" nixup needs to know
-*which branch* each snapshot is tracking, and a revision does not carry that: a
-commit does not belong to a branch, a branch is a movable pointer at a commit.
+The file has four parts, three of which matter here:
 
-Rather than complicate packages.nix (flake.nix reads `sources` before nixpkgs
-exists, so it has to stay plain data), the branch mapping lives here: guessed
-from the snapshot's name, overridable in nixup.toml.
+    os       the name of the alias whose nixpkgs builds the operating system
+    default  the name of the alias used by an entry that only says name + desc
+    aliases  name → a half-written entry, merged under whatever the entry says
+    programs the list
+
+An alias is just a partial entry, so resolving one is a dict merge with the
+entry's own fields winning. That is done on the Nix side, where the data lives.
+
+One thing packages.nix does not have to record is which *branch* a nixpkgs
+snapshot follows: a revision is a complete answer for building, and a commit
+does not belong to a branch — a branch is a movable pointer at a commit. So
+`branch` is optional, and when it is absent nixup guesses from the alias name.
 """
 
 from __future__ import annotations
 
 import os
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,8 +26,15 @@ from .nix import eval_json, nix_string
 
 DEFAULT_NIXOS_DIR = Path("/etc/nixos")
 
-# Names that mean "the current stable NixOS release" rather than a rolling tree.
-_STABLE_ALIASES = {"stable", "base", "release", "nixos"}
+NIXPKGS_KIND = "nixpkgs"
+
+# Kinds pinned by a revision, so there is a branch to compare against. The rest
+# (tarball, binary, local) are pinned by a hash or a path and have no history.
+REPO_KINDS = ("github", "gitlab", "git")
+
+# Alias names that mean "the current stable NixOS release" when no branch is
+# declared. Only a fallback; `branch` in the alias always wins.
+_STABLE_ALIASES = {"stable", "nixos-stable", "os", "default", "release", "nixos"}
 
 
 def nixos_dir() -> Path:
@@ -30,77 +42,137 @@ def nixos_dir() -> Path:
 
 
 @dataclass(frozen=True)
-class Snapshot:
-    """One entry of `sources`: a named nixpkgs revision."""
+class Alias:
+    """One entry of `aliases`."""
 
     name: str
-    rev: str
-    branch: str
-    is_base: bool = False
+    kind: str
+    rev: str | None = None
+    branch: str | None = None
+    owner: str | None = None
+    repo: str | None = None
+    domain: str | None = None
+    is_os: bool = False
+    is_default: bool = False
+    raw: dict = field(default_factory=dict)
 
     @property
     def short(self) -> str:
-        return self.rev[:7]
+        return (self.rev or "")[:7]
+
+    @property
+    def is_nixpkgs(self) -> bool:
+        return self.kind == NIXPKGS_KIND
+
+    @property
+    def roles(self) -> str:
+        parts = [n for n, on in (("os", self.is_os), ("default", self.is_default)) if on]
+        return "+".join(parts)
+
+    @property
+    def url(self) -> str | None:
+        """Where to ask `git ls-remote` about this alias' branch."""
+        if not self.is_nixpkgs and self.kind not in REPO_KINDS:
+            return None
+        host = self.domain or ("gitlab.com" if self.kind == "gitlab" else "github.com")
+        owner = self.owner or ("NixOS" if self.is_nixpkgs else None)
+        repo = self.repo or ("nixpkgs" if self.is_nixpkgs else None)
+        if not (owner and repo):
+            return None
+        return f"https://{host}/{owner}/{repo}"
 
 
 @dataclass
 class Program:
-    """One entry of `programs`, as written in packages.nix."""
+    """One entry of `programs`, with its alias already merged in."""
 
     name: str
     desc: str = ""
-    source: str = "stable"
+    kind: str = NIXPKGS_KIND
+    alias: str | None = None  # which alias it came from, for display
     owner: str | None = None
     repo: str | None = None
+    domain: str | None = None
     rev: str | None = None
     version: str | None = None
+    attr: str | None = None
+    url: str | None = None
+    hash: str | None = None
     recipe: str | None = None
     install: bool = True
     raw: dict = field(default_factory=dict)
 
     @property
     def from_nixpkgs(self) -> bool:
-        return self.source not in ("flake", "github")
+        return self.kind == NIXPKGS_KIND
+
+    @property
+    def nixpkgs_attr(self) -> str:
+        return self.attr or self.name
 
     @property
     def forge_url(self) -> str | None:
+        if self.kind not in REPO_KINDS:
+            return None
+        host = self.domain or ("gitlab.com" if self.kind == "gitlab" else "github.com")
         if self.owner and self.repo:
-            return f"https://github.com/{self.owner}/{self.repo}"
+            return f"https://{host}/{self.owner}/{self.repo}"
         return None
 
 
 @dataclass
 class Config:
-    snapshots: dict[str, Snapshot]
+    aliases: dict[str, Alias]
     programs: list[Program]
     path: Path
+    os_alias: str
+    default_alias: str
 
-    def snapshot_for(self, program: Program) -> Snapshot | None:
-        return self.snapshots.get(program.source)
+    def alias_of(self, program: Program) -> Alias | None:
+        return self.aliases.get(program.alias) if program.alias else None
 
 
-# `recipe` is a Nix path; asking for it as JSON would copy the file into the
-# store. toString keeps it a plain string. Everything else in an entry is
-# already a string or a bool, so it survives JSON untouched.
+# The alias merge happens in Nix: it is the same `alias // entry` the manager
+# does, so nixup cannot drift from what actually gets built. `recipe` is a Nix
+# path, and asking for it as JSON would copy the file into the store, so it is
+# flattened to a string first.
 _READ_EXPR = """
 let
-  data = import {path};
-in
-{{
-  sources = data.sources;
-  programs = map (
+  data = import @PATH@;
+  aliases = data.aliases or { };
+  roles = {
+    os = data.os or null;
+    default = data.default or null;
+  };
+
+  resolve =
     e:
-    builtins.removeAttrs e [ "recipe" ]
-    // {{
+    let
+      aliasName =
+        if e ? from then
+          e.from
+        else if e ? kind then
+          null
+        else
+          roles.default;
+      alias = if aliasName == null then { } else (aliases.${aliasName} or { });
+    in
+    alias
+    // builtins.removeAttrs e [ "from" ]
+    // {
+      __alias = aliasName;
       recipe = if e ? recipe then toString e.recipe else null;
-    }}
-  ) data.programs;
-}}
+    };
+in
+{
+  inherit roles aliases;
+  programs = map resolve (data.programs or [ ]);
+}
 """
 
 
 def _nixos_release() -> str:
-    """The NixOS release this host runs, in `YY.MM` form; used to guess a branch."""
+    """The NixOS release this host runs, in `YY.MM` form."""
     try:
         for line in Path("/etc/os-release").read_text().splitlines():
             if line.startswith("VERSION_ID="):
@@ -111,11 +183,11 @@ def _nixos_release() -> str:
 
 
 def guess_branch(name: str, release: str | None = None) -> str:
-    """Which branch a snapshot called `name` is most likely following.
+    """Fallback for an alias that declares no `branch`.
 
-    Only a default. Hydra builds the channel branches before advancing them, so
-    their tips are guaranteed to be in the binary cache — which is why nixup
-    compares against a branch tip and not against master.
+    Hydra builds the channel branches before advancing them, so a revision taken
+    from a channel tip is in the binary cache by construction — which is why
+    nixup compares against a channel branch and not against master.
     """
     lowered = name.lower()
     if "unstable" in lowered:
@@ -124,23 +196,6 @@ def guess_branch(name: str, release: str | None = None) -> str:
         release = release or _nixos_release()
         return "nixpkgs-unstable" if release == "unstable" else f"nixos-{release}"
     return "nixpkgs-unstable"
-
-
-def _branch_overrides(directory: Path) -> dict[str, str]:
-    """[branches] from nixup.toml, next to packages.nix or under ~/.config."""
-    candidates = [
-        directory / "nixup.toml",
-        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nixup/config.toml",
-    ]
-    for candidate in candidates:
-        try:
-            data = tomllib.loads(candidate.read_text())
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
-        branches = data.get("branches")
-        if isinstance(branches, dict):
-            return {str(k): str(v) for k, v in branches.items()}
-    return {}
 
 
 def load(directory: Path | None = None) -> Config:
@@ -152,49 +207,68 @@ def load(directory: Path | None = None) -> Config:
             "NIXUP_NIXOS_DIR=/path/to/dir."
         )
 
-    # --impure because the expression reaches outside any flake, at an absolute
-    # path. Reading a local file is the one impure thing nixup does.
-    data = eval_json(_READ_EXPR.format(path=nix_string(str(packages_nix))), impure=True)
+    # A token rather than str.format: the expression is full of Nix braces, and
+    # escaping every one of them makes it unreadable.
+    expr = _READ_EXPR.replace("@PATH@", nix_string(str(packages_nix)))
+
+    # --impure because the expression reaches an absolute path outside any
+    # flake. Reading a local file is the one impure thing nixup does.
+    data = eval_json(expr, impure=True)
     if not isinstance(data, dict):
         raise TypeError("packages.nix did not evaluate to an attribute set")
 
-    raw_sources = data.get("sources") or {}
-    raw_programs = data.get("programs") or []
-
-    overrides = _branch_overrides(directory)
+    roles = data.get("roles") or {}
+    os_alias = roles.get("os") or ""
+    default_alias = roles.get("default") or ""
     release = _nixos_release()
 
-    # `base` usually aliases another entry (`base = stable;`), so the same rev
-    # shows up twice. Keep both names but remember which one is the OS.
-    base_rev = raw_sources.get("base")
-    snapshots: dict[str, Snapshot] = {}
-    for name, rev in raw_sources.items():
-        if not isinstance(rev, str):
+    aliases: dict[str, Alias] = {}
+    for name, body in (data.get("aliases") or {}).items():
+        if not isinstance(body, dict):
             continue
-        snapshots[name] = Snapshot(
+        kind = body.get("kind") or NIXPKGS_KIND
+        aliases[name] = Alias(
             name=name,
-            rev=rev,
-            branch=overrides.get(name) or guess_branch(name, release),
-            is_base=rev == base_rev,
+            kind=kind,
+            rev=body.get("rev"),
+            branch=body.get("branch")
+            or (guess_branch(name, release) if kind == NIXPKGS_KIND else None),
+            owner=body.get("owner"),
+            repo=body.get("repo"),
+            domain=body.get("domain"),
+            is_os=name == os_alias,
+            is_default=name == default_alias,
+            raw=body,
         )
 
     programs = []
-    for entry in raw_programs:
+    for entry in data.get("programs") or []:
         if not isinstance(entry, dict) or "name" not in entry:
             continue
         programs.append(
             Program(
                 name=entry["name"],
                 desc=entry.get("desc", ""),
-                source=entry.get("source", "stable"),
+                kind=entry.get("kind") or NIXPKGS_KIND,
+                alias=entry.get("__alias"),
                 owner=entry.get("owner"),
                 repo=entry.get("repo"),
+                domain=entry.get("domain"),
                 rev=entry.get("rev"),
                 version=entry.get("version"),
+                attr=entry.get("attr"),
+                url=entry.get("url"),
+                hash=entry.get("hash"),
                 recipe=entry.get("recipe"),
                 install=entry.get("install", True),
                 raw=entry,
             )
         )
 
-    return Config(snapshots=snapshots, programs=programs, path=packages_nix)
+    return Config(
+        aliases=aliases,
+        programs=programs,
+        path=packages_nix,
+        os_alias=os_alias,
+        default_alias=default_alias,
+    )
